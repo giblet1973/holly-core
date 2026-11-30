@@ -122,6 +122,7 @@ services:
     ports:
       - "9092:9092"                          # Receives raw PCM audio from Asterisk AudioSocket
     volumes:
+      - /home/giblet/holly-core/salad-bot/bot.py:/app/bot.py:ro
       - /home/giblet/holly-core/salad-bot/voices:/app/voices:ro
       - salad_models:/root/.cache            # Caches Whisper & F5-TTS weights across rebuilds
     environment:

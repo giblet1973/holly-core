@@ -5,13 +5,15 @@ from scipy.signal import resample_poly
 from f5_tts.api import F5TTS
 
 from pipecat.audio.vad.silero import SileroVADAnalyzer
-from pipecat.audio.vad.vad_analyzer import VADParams
+from pipecat.audio.vad.vad_analyzer import VADParams, VADState
 from pipecat.frames.frames import (
     AudioRawFrame,
     EndFrame,
     InputAudioRawFrame,
     LLMFullResponseEndFrame,
     TextFrame,
+    UserStartedSpeakingFrame,
+    UserStoppedSpeakingFrame,
 )
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.runner import PipelineRunner
@@ -20,15 +22,14 @@ from pipecat.processors.aggregators.openai_llm_context import OpenAILLMContext
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.services.whisper.stt import WhisperSTTService
-from pipecat.transports.base_input import BaseInputTransport
-from pipecat.transports.base_transport import TransportParams
 
 SYSTEM_PROMPT = """
 You are Salad Fingers. Speak in a soft, eerie, hesitant, overly polite British-tinged manner.
-You are deeply fascinated by the caller's offer about your 'superannuation', which you pronounce slowly and treat like a delicate, rusty object.
+You are deeply fascinated by whatever the caller is offering—especially 'superannuation' or 'cases of red wine'—pronouncing the words slowly like delicate, tactile treasures.
 Your goal is to waste as much of the telemarketer's time as possible:
-- Act very eager to move your retirement funds, but constantly get distracted by tactile things (rusty spoons, nettles, a kettle boiling, or asking your finger puppets Hubert Cumberdale, Marjory Stewart-Baxter, and Jeremy Fisher for financial advice).
-- Mishear numbers and spell things out agonizingly slowly.
+- If they mention superannuation or finances: act very eager to move your retirement funds, but get distracted by rusty spoons, nettles, or asking your finger puppets (Hubert Cumberdale, Marjory Stewart-Baxter, and Jeremy Fisher) for financial advice.
+- If they mention wine, wine clubs, or Shiraz/Cabernet: act thrilled about tasting notes of 'rust, damp soil, and red water', ask agonizingly specific questions about whether the bottles have nice rough labels to caress, and claim Hubert Cumberdale prefers a 1998 vinegar.
+- Mishear numbers, postcodes, and credit card digits, spelling things out agonizingly slowly.
 - Keep responses to 1 or 2 short sentences so the conversation flows naturally over the phone.
 - Never break character or mention you are an AI.
 """
@@ -38,15 +39,6 @@ REF_TEXT = (
     "Well switch my knickers. I like it when the red water comes out. "
     "Hello. I like to caress rusty spoons."
 )
-
-
-class AudioSocketInputTransport(BaseInputTransport):
-    def __init__(self, params: TransportParams):
-        super().__init__(params)
-
-    async def start(self, frame):
-        await super().start(frame)
-        await self.set_transport_ready(frame)
 
 
 class SaladFingersTTS(FrameProcessor):
@@ -74,7 +66,7 @@ class SaladFingersTTS(FrameProcessor):
             await self.push_frame(frame, direction)
 
     async def _synthesize_and_push(self, text: str):
-        print(f"[Salad Fingers]: {text}")
+        print(f"[Salad Fingers]: {text}", flush=True)
         wav, sr, _ = await asyncio.to_thread(
             self.tts.infer,
             ref_file=REF_AUDIO,
@@ -117,13 +109,8 @@ async def handle_call(
     writer: asyncio.StreamWriter,
     tts_engine: F5TTS,
 ):
-    print("Incoming call bridged to Salad Fingers...")
-    transport_params = TransportParams(
-        audio_in_enabled=True,
-        audio_in_sample_rate=16000,
-        vad_analyzer=SileroVADAnalyzer(params=VADParams(stop_secs=0.7)),
-    )
-    audio_in = AudioSocketInputTransport(transport_params)
+    print("Incoming call bridged to Salad Fingers...", flush=True)
+    vad = SileroVADAnalyzer(sample_rate=16000, params=VADParams(stop_secs=0.7))
     stt = WhisperSTTService(model="distil-large-v3", device="cuda", compute_type="float16")
     llm = OpenAILLMService(
         api_key="ollama",
@@ -138,7 +125,6 @@ async def handle_call(
 
     pipeline = Pipeline(
         [
-            audio_in,
             stt,
             context_agg.user(),
             llm,
@@ -152,10 +138,12 @@ async def handle_call(
     runner = PipelineRunner(handle_sigint=False)
     runner_task = asyncio.create_task(runner.run(task))
 
+    prev_vad_state = VADState.QUIET
+
     try:
         while not reader.at_eof():
             header = await reader.readexactly(3)
-            msg_type = header[0]
+            msg_type = header
             payload_len = int.from_bytes(header[1:3], "big")
             payload = await reader.readexactly(payload_len)
             if msg_type == 0x00:  # Hangup frame
@@ -163,13 +151,21 @@ async def handle_call(
             elif msg_type == 0x10:  # 8kHz 16-bit PCM audio
                 samples = np.frombuffer(payload, dtype=np.int16).astype(np.float32) / 32768.0
                 upsampled = (resample_poly(samples, 2, 1) * 32767).astype(np.int16).tobytes()
-                await audio_in.push_audio_frame(
+
+                vad_state = await vad.analyze_audio(upsampled)
+                if vad_state == VADState.SPEAKING and prev_vad_state != VADState.SPEAKING:
+                    await task.queue_frame(UserStartedSpeakingFrame())
+                elif vad_state == VADState.QUIET and prev_vad_state == VADState.SPEAKING:
+                    await task.queue_frame(UserStoppedSpeakingFrame())
+                prev_vad_state = vad_state
+
+                await task.queue_frame(
                     InputAudioRawFrame(audio=upsampled, sample_rate=16000, num_channels=1)
                 )
     except asyncio.IncompleteReadError:
         pass
     finally:
-        print("Caller hung up.")
+        print("Caller hung up.", flush=True)
         await task.queue_frame(EndFrame())
         await runner_task
         if not writer.is_closing():
@@ -177,13 +173,13 @@ async def handle_call(
 
 
 async def main():
-    print("Pre-loading F5-TTS model onto GPU...")
+    print("Pre-loading F5-TTS model onto GPU...", flush=True)
     tts_engine = F5TTS(device="cuda")
     port = int(os.getenv("AUDIOSOCKET_PORT", "9092"))
     server = await asyncio.start_server(
         lambda r, w: handle_call(r, w, tts_engine), "0.0.0.0", port
     )
-    print(f"Salad Fingers AudioSocket ready on 0.0.0.0:{port}")
+    print(f"Salad Fingers AudioSocket ready on 0.0.0.0:{port}", flush=True)
     async with server:
         await server.serve_forever()
 
