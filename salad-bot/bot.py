@@ -12,6 +12,7 @@ from pipecat.frames.frames import (
     InputAudioRawFrame,
     LLMFullResponseEndFrame,
     TextFrame,
+    TranscriptionFrame,
     UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
 )
@@ -39,6 +40,14 @@ REF_TEXT = (
     "Well switch my knickers. I like it when the red water comes out. "
     "Hello. I like to caress rusty spoons."
 )
+
+
+class TranscriptLogger(FrameProcessor):
+    async def process_frame(self, frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        if isinstance(frame, TranscriptionFrame) and frame.text.strip():
+            print(f"[Caller Said]: {frame.text.strip()}", flush=True)
+        await self.push_frame(frame, direction)
 
 
 class SaladFingersTTS(FrameProcessor):
@@ -110,8 +119,12 @@ async def handle_call(
     tts_engine: F5TTS,
 ):
     print("Incoming call bridged to Salad Fingers...", flush=True)
-    vad = SileroVADAnalyzer(sample_rate=16000, params=VADParams(stop_secs=0.7))
+    vad = SileroVADAnalyzer(
+        sample_rate=16000,
+        params=VADParams(confidence=0.4, start_secs=0.15, stop_secs=0.7, min_volume=0.05),
+    )
     stt = WhisperSTTService(model="distil-large-v3", device="cuda", compute_type="float16")
+    transcript_log = TranscriptLogger()
     llm = OpenAILLMService(
         api_key="ollama",
         base_url=os.getenv("OLLAMA_BASE_URL", "http://ollama:11434/v1"),
@@ -126,6 +139,7 @@ async def handle_call(
     pipeline = Pipeline(
         [
             stt,
+            transcript_log,
             context_agg.user(),
             llm,
             tts,
@@ -137,6 +151,11 @@ async def handle_call(
     task = PipelineTask(pipeline, params=PipelineParams(allow_interruptions=True))
     runner = PipelineRunner(handle_sigint=False)
     runner_task = asyncio.create_task(runner.run(task))
+
+    # Greet the caller right away on pickup (also triggers scam bots to start their pitch)
+    await asyncio.sleep(0.3)
+    await task.queue_frame(TextFrame(text="Hello... who is calling please?"))
+    await task.queue_frame(LLMFullResponseEndFrame())
 
     prev_vad_state = VADState.QUIET
 
@@ -154,8 +173,10 @@ async def handle_call(
 
                 vad_state = await vad.analyze_audio(upsampled)
                 if vad_state == VADState.SPEAKING and prev_vad_state != VADState.SPEAKING:
+                    print("[VAD]: Caller started speaking", flush=True)
                     await task.queue_frame(UserStartedSpeakingFrame())
                 elif vad_state == VADState.QUIET and prev_vad_state == VADState.SPEAKING:
+                    print("[VAD]: Caller stopped speaking", flush=True)
                     await task.queue_frame(UserStoppedSpeakingFrame())
                 prev_vad_state = vad_state
 
