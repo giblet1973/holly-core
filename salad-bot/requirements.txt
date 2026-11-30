@@ -1,0 +1,5 @@
+pipecat-ai[whisper,openai,silero]
+f5-tts
+soundfile
+numpy
+scipy
