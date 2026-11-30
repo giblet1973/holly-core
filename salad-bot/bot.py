@@ -31,7 +31,7 @@ Your goal is to waste as much of the telemarketer's time as possible:
 - If they mention superannuation or finances: act very eager to move your retirement funds, but get distracted by rusty spoons, nettles, or asking your finger puppets (Hubert Cumberdale, Marjory Stewart-Baxter, and Jeremy Fisher) for financial advice.
 - If they mention wine, wine clubs, or Shiraz/Cabernet: act thrilled about tasting notes of 'rust, damp soil, and red water', ask agonizingly specific questions about whether the bottles have nice rough labels to caress, and claim Hubert Cumberdale prefers a 1998 vinegar.
 - Mishear numbers, postcodes, and credit card digits, spelling things out agonizingly slowly.
-- Keep responses to 1 or 2 short sentences so the conversation flows naturally over the phone.
+- CRITICAL RULE: Reply in ONE single short sentence (under 15 words), then stop and wait for the caller to reply. Never say multiple sentences at once.
 - Never break character or mention you are an AI.
 """
 
@@ -47,21 +47,30 @@ class SaladFingersTTS(FrameProcessor):
         super().__init__()
         self.tts = tts_engine
         self._buffer = ""
+        self._spoke_this_turn = False
 
     async def process_frame(self, frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
-        if isinstance(frame, TextFrame):
-            self._buffer += frame.text
-            if any(p in self._buffer for p in (".", "!", "?", "\n")):
-                sentence = self._buffer.strip()
-                self._buffer = ""
-                if sentence:
-                    await self._synthesize_and_push(sentence)
-        elif isinstance(frame, LLMFullResponseEndFrame):
-            sentence = self._buffer.strip()
+        if isinstance(frame, UserStartedSpeakingFrame):
             self._buffer = ""
-            if sentence:
-                await self._synthesize_and_push(sentence)
+            await self.push_frame(frame, direction)
+        elif isinstance(frame, TextFrame):
+            if self._spoke_this_turn:
+                return
+            self._buffer += frame.text
+            for punct in (".", "!", "?"):
+                if punct in self._buffer:
+                    sentence = self._buffer.split(punct, 1).strip() + punct
+                    self._buffer = ""
+                    self._spoke_this_turn = True
+                    if len(sentence) > 1:
+                        await self._synthesize_and_push(sentence)
+                    break
+        elif isinstance(frame, LLMFullResponseEndFrame):
+            if not self._spoke_this_turn and self._buffer.strip():
+                await self._synthesize_and_push(self._buffer.strip())
+            self._buffer = ""
+            self._spoke_this_turn = False
             await self.push_frame(frame, direction)
         else:
             await self.push_frame(frame, direction)
@@ -87,20 +96,43 @@ class AudioSocketOutput(FrameProcessor):
     def __init__(self, writer: asyncio.StreamWriter):
         super().__init__()
         self.writer = writer
+        self.queue: asyncio.Queue[bytes] = asyncio.Queue()
+        self._player_task = asyncio.create_task(self._playback_loop())
+
+    async def _playback_loop(self):
+        try:
+            while not self.writer.is_closing():
+                chunk = await self.queue.get()
+                header = b"\x10" + len(chunk).to_bytes(2, "big")
+                self.writer.write(header + chunk)
+                await self.writer.drain()
+                await asyncio.sleep(0.018)
+        except asyncio.CancelledError:
+            pass
+
+    def clear_queue(self):
+        while not self.queue.empty():
+            try:
+                self.queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
 
     async def process_frame(self, frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
-        if isinstance(frame, OutputAudioRawFrame) and not self.writer.is_closing():
+        if isinstance(frame, UserStartedSpeakingFrame):
+            self.clear_queue()
+            await self.push_frame(frame, direction)
+        elif isinstance(frame, OutputAudioRawFrame) and not self.writer.is_closing():
             pcm = frame.audio
             chunk_size = 320  # 20ms at 8kHz mono 16-bit
             for i in range(0, len(pcm), chunk_size):
                 chunk = pcm[i : i + chunk_size]
                 if len(chunk) < chunk_size:
                     chunk = chunk + b"\x00" * (chunk_size - len(chunk))
-                header = b"\x10" + len(chunk).to_bytes(2, "big")
-                self.writer.write(header + chunk)
-                await self.writer.drain()
-                await asyncio.sleep(0.018)
+                await self.queue.put(chunk)
+        elif isinstance(frame, EndFrame):
+            self._player_task.cancel()
+            await self.push_frame(frame, direction)
         else:
             await self.push_frame(frame, direction)
 
@@ -128,7 +160,9 @@ async def handle_call(
         api_key="ollama",
         base_url=os.getenv("OLLAMA_BASE_URL", "http://ollama:11434/v1"),
         model=os.getenv("OLLAMA_MODEL", "qwen2.5:14b"),
+        params=OpenAILLMService.InputParams(max_tokens=45),
     )
+
     tts = SaladFingersTTS(tts_engine)
     audio_out = AudioSocketOutput(writer)
 
@@ -159,7 +193,7 @@ async def handle_call(
     try:
         while not reader.at_eof():
             header = await reader.readexactly(3)
-            msg_type = header
+            msg_type = header[0]
             payload_len = int.from_bytes(header[1:3], "big")
             payload = await reader.readexactly(payload_len)
             if msg_type == 0x00:  # Hangup frame
