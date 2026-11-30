@@ -47,6 +47,7 @@ services:
     restart: always
     environment:
       - DCGM_EXPORTER_INTERVAL=1000          # Scrapes the GPU every 1 second
+      - NVIDIA_MIG_MONITOR_DEVICES=          # Clears datacenter MIG flag for consumer GPUs
     expose:
       - "9400"                                # Exposes the port internally within the Docker network
     deploy:
