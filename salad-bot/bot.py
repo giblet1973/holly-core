@@ -7,10 +7,10 @@ from f5_tts.api import F5TTS
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.audio.vad.vad_analyzer import VADParams, VADState
 from pipecat.frames.frames import (
-    AudioRawFrame,
     EndFrame,
     InputAudioRawFrame,
     LLMFullResponseEndFrame,
+    OutputAudioRawFrame,
     TextFrame,
     TranscriptionFrame,
     UserStartedSpeakingFrame,
@@ -86,7 +86,7 @@ class SaladFingersTTS(FrameProcessor):
         pcm_8k = resample_poly(wav, 8000, sr)
         pcm_int16 = np.clip(pcm_8k * 32767, -32768, 32767).astype(np.int16).tobytes()
         await self.push_frame(
-            AudioRawFrame(audio=pcm_int16, sample_rate=8000, num_channels=1),
+            OutputAudioRawFrame(audio=pcm_int16, sample_rate=8000, num_channels=1),
             FrameDirection.DOWNSTREAM,
         )
 
@@ -98,7 +98,7 @@ class AudioSocketOutput(FrameProcessor):
 
     async def process_frame(self, frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
-        if isinstance(frame, AudioRawFrame) and not self.writer.is_closing():
+        if isinstance(frame, OutputAudioRawFrame) and not self.writer.is_closing():
             pcm = frame.audio
             chunk_size = 320  # 20ms at 8kHz mono 16-bit
             for i in range(0, len(pcm), chunk_size):
@@ -152,7 +152,6 @@ async def handle_call(
     runner = PipelineRunner(handle_sigint=False)
     runner_task = asyncio.create_task(runner.run(task))
 
-    # Greet the caller right away on pickup (also triggers scam bots to start their pitch)
     await asyncio.sleep(0.3)
     await task.queue_frame(TextFrame(text="Hello... who is calling please?"))
     await task.queue_frame(LLMFullResponseEndFrame())
