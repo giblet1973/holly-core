@@ -99,10 +99,49 @@ services:
     volumes:
       - focalboard_data:/opt/focalboard/data
 
+  # ============================================================================
+  # TELEPHONY INGRESS: ASTERISK SIP PBX + AUDIOSOCKET BRIDGE
+  # ============================================================================
+  asterisk:
+    image: andrius/asterisk:latest
+    container_name: telephony-asterisk
+    restart: always
+    network_mode: host
+    volumes:
+      - /home/giblet/holly-core/asterisk/pjsip.conf:/etc/asterisk/pjsip.conf:ro
+      - /home/giblet/holly-core/asterisk/extensions.conf:/etc/asterisk/extensions.conf:ro
+      - /home/giblet/holly-core/asterisk/modules.conf:/etc/asterisk/modules.conf:ro
+
+  # ============================================================================
+  # VOICE AI PIPELINE: PIPECAT + FASTER-WHISPER + F5-TTS (SALAD FINGERS)
+  # ============================================================================
+  salad-bot:
+    build: /home/giblet/holly-core/salad-bot
+    container_name: ai-salad-fingers
+    restart: always
+    ports:
+      - "9092:9092"                          # Receives raw PCM audio from Asterisk AudioSocket
+    volumes:
+      - /home/giblet/holly-core/salad-bot/voices:/app/voices:ro
+      - salad_models:/root/.cache            # Caches Whisper & F5-TTS weights across rebuilds
+    environment:
+      - OLLAMA_BASE_URL=http://ollama:11434/v1
+      - OLLAMA_MODEL=qwen2.5:14b             # Match your exact pulled Qwen 14B tag
+      - AUDIOSOCKET_PORT=9092
+    depends_on:
+      - ollama
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
 volumes:
   ollama_data:
   open-webui_data:
   prometheus-data:
   grafana-data:
   focalboard_data:
-
+  salad_models:
