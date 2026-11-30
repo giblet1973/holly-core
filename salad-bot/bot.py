@@ -9,8 +9,8 @@ from pipecat.audio.vad.vad_analyzer import VADParams
 from pipecat.frames.frames import (
     AudioRawFrame,
     EndFrame,
+    InputAudioRawFrame,
     LLMFullResponseEndFrame,
-    StartFrame,
     TextFrame,
 )
 from pipecat.pipeline.pipeline import Pipeline
@@ -20,6 +20,8 @@ from pipecat.processors.aggregators.openai_llm_context import OpenAILLMContext
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.services.whisper.stt import WhisperSTTService
+from pipecat.transports.base_input import BaseInputTransport
+from pipecat.transports.base_transport import TransportParams
 
 SYSTEM_PROMPT = """
 You are Salad Fingers. Speak in a soft, eerie, hesitant, overly polite British-tinged manner.
@@ -38,6 +40,15 @@ REF_TEXT = (
 )
 
 
+class AudioSocketInputTransport(BaseInputTransport):
+    def __init__(self, params: TransportParams):
+        super().__init__(params)
+
+    async def start(self, frame):
+        await super().start(frame)
+        await self.set_transport_ready(frame)
+
+
 class SaladFingersTTS(FrameProcessor):
     def __init__(self, tts_engine: F5TTS):
         super().__init__()
@@ -48,7 +59,6 @@ class SaladFingersTTS(FrameProcessor):
         await super().process_frame(frame, direction)
         if isinstance(frame, TextFrame):
             self._buffer += frame.text
-            # Flush on sentence boundaries for low-latency phone turns
             if any(p in self._buffer for p in (".", "!", "?", "\n")):
                 sentence = self._buffer.strip()
                 self._buffer = ""
@@ -64,6 +74,7 @@ class SaladFingersTTS(FrameProcessor):
             await self.push_frame(frame, direction)
 
     async def _synthesize_and_push(self, text: str):
+        print(f"[Salad Fingers]: {text}")
         wav, sr, _ = await asyncio.to_thread(
             self.tts.infer,
             ref_file=REF_AUDIO,
@@ -71,7 +82,6 @@ class SaladFingersTTS(FrameProcessor):
             gen_text=text,
             speed=0.92,
         )
-        # Resample 24kHz float32 -> 8kHz 16-bit signed linear PCM for Asterisk AudioSocket
         pcm_8k = resample_poly(wav, 8000, sr)
         pcm_int16 = np.clip(pcm_8k * 32767, -32768, 32767).astype(np.int16).tobytes()
         await self.push_frame(
@@ -81,8 +91,6 @@ class SaladFingersTTS(FrameProcessor):
 
 
 class AudioSocketOutput(FrameProcessor):
-    """Chunks 8kHz PCM into 20ms (320-byte) Asterisk AudioSocket frames."""
-
     def __init__(self, writer: asyncio.StreamWriter):
         super().__init__()
         self.writer = writer
@@ -99,7 +107,7 @@ class AudioSocketOutput(FrameProcessor):
                 header = b"\x10" + len(chunk).to_bytes(2, "big")
                 self.writer.write(header + chunk)
                 await self.writer.drain()
-                await asyncio.sleep(0.018)  # Pace audio smoothly at real-time 20ms cadence
+                await asyncio.sleep(0.018)
         else:
             await self.push_frame(frame, direction)
 
@@ -110,7 +118,12 @@ async def handle_call(
     tts_engine: F5TTS,
 ):
     print("Incoming call bridged to Salad Fingers...")
-    vad = SileroVADAnalyzer(params=VADParams(stop_secs=0.6))
+    transport_params = TransportParams(
+        audio_in_enabled=True,
+        audio_in_sample_rate=16000,
+        vad_analyzer=SileroVADAnalyzer(params=VADParams(stop_secs=0.7)),
+    )
+    audio_in = AudioSocketInputTransport(transport_params)
     stt = WhisperSTTService(model="distil-large-v3", device="cuda", compute_type="float16")
     llm = OpenAILLMService(
         api_key="ollama",
@@ -125,6 +138,7 @@ async def handle_call(
 
     pipeline = Pipeline(
         [
+            audio_in,
             stt,
             context_agg.user(),
             llm,
@@ -141,17 +155,17 @@ async def handle_call(
     try:
         while not reader.at_eof():
             header = await reader.readexactly(3)
-            msg_type = header
+            msg_type = header[0]
             payload_len = int.from_bytes(header[1:3], "big")
             payload = await reader.readexactly(payload_len)
-            if msg_type == 0x00:  # Hangup frame from Asterisk
+            if msg_type == 0x00:  # Hangup frame
                 break
-            elif msg_type == 0x10:  # 8kHz 16-bit PCM from caller
+            elif msg_type == 0x10:  # 8kHz 16-bit PCM audio
                 samples = np.frombuffer(payload, dtype=np.int16).astype(np.float32) / 32768.0
                 upsampled = (resample_poly(samples, 2, 1) * 32767).astype(np.int16).tobytes()
-                frame = AudioRawFrame(audio=upsampled, sample_rate=16000, num_channels=1)
-                await vad.analyze_audio(upsampled)
-                await task.queue_frame(frame)
+                await audio_in.push_audio_frame(
+                    InputAudioRawFrame(audio=upsampled, sample_rate=16000, num_channels=1)
+                )
     except asyncio.IncompleteReadError:
         pass
     finally:
