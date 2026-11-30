@@ -1,14 +1,15 @@
 import asyncio
 import os
+import time
 import numpy as np
 from scipy.signal import resample_poly
+from faster_whisper import WhisperModel
 from f5_tts.api import F5TTS
 
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.audio.vad.vad_analyzer import VADParams, VADState
 from pipecat.frames.frames import (
     EndFrame,
-    InputAudioRawFrame,
     LLMFullResponseEndFrame,
     OutputAudioRawFrame,
     TextFrame,
@@ -22,7 +23,6 @@ from pipecat.pipeline.task import PipelineParams, PipelineTask
 from pipecat.processors.aggregators.openai_llm_context import OpenAILLMContext
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.openai.llm import OpenAILLMService
-from pipecat.services.whisper.stt import WhisperSTTService
 
 SYSTEM_PROMPT = """
 You are Salad Fingers. Speak in a soft, eerie, hesitant, overly polite British-tinged manner.
@@ -40,14 +40,6 @@ REF_TEXT = (
     "Well switch my knickers. I like it when the red water comes out. "
     "Hello. I like to caress rusty spoons."
 )
-
-
-class TranscriptLogger(FrameProcessor):
-    async def process_frame(self, frame, direction: FrameDirection):
-        await super().process_frame(frame, direction)
-        if isinstance(frame, TranscriptionFrame) and frame.text.strip():
-            print(f"[Caller Said]: {frame.text.strip()}", flush=True)
-        await self.push_frame(frame, direction)
 
 
 class SaladFingersTTS(FrameProcessor):
@@ -113,18 +105,25 @@ class AudioSocketOutput(FrameProcessor):
             await self.push_frame(frame, direction)
 
 
+def transcribe_buffer(whisper_model: WhisperModel, pcm_bytes: bytes) -> str:
+    audio = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+    segments, _ = whisper_model.transcribe(audio, language="en", beam_size=1)
+    return " ".join(seg.text.strip() for seg in segments).strip()
+
+
 async def handle_call(
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
+    whisper_model: WhisperModel,
     tts_engine: F5TTS,
 ):
     print("Incoming call bridged to Salad Fingers...", flush=True)
     vad = SileroVADAnalyzer(
         sample_rate=16000,
-        params=VADParams(confidence=0.4, start_secs=0.15, stop_secs=0.7, min_volume=0.05),
+        params=VADParams(confidence=0.45, start_secs=0.2, stop_secs=0.7, min_volume=0.01),
     )
-    stt = WhisperSTTService(model="distil-large-v3", device="cuda", compute_type="float16")
-    transcript_log = TranscriptLogger()
+    vad.set_sample_rate(16000)
+
     llm = OpenAILLMService(
         api_key="ollama",
         base_url=os.getenv("OLLAMA_BASE_URL", "http://ollama:11434/v1"),
@@ -138,8 +137,6 @@ async def handle_call(
 
     pipeline = Pipeline(
         [
-            stt,
-            transcript_log,
             context_agg.user(),
             llm,
             tts,
@@ -157,6 +154,7 @@ async def handle_call(
     await task.queue_frame(LLMFullResponseEndFrame())
 
     prev_vad_state = VADState.QUIET
+    speech_buffer = bytearray()
 
     try:
         while not reader.at_eof():
@@ -171,17 +169,31 @@ async def handle_call(
                 upsampled = (resample_poly(samples, 2, 1) * 32767).astype(np.int16).tobytes()
 
                 vad_state = await vad.analyze_audio(upsampled)
-                if vad_state == VADState.SPEAKING and prev_vad_state != VADState.SPEAKING:
-                    print("[VAD]: Caller started speaking", flush=True)
-                    await task.queue_frame(UserStartedSpeakingFrame())
-                elif vad_state == VADState.QUIET and prev_vad_state == VADState.SPEAKING:
+                if vad_state != VADState.QUIET:
+                    if prev_vad_state == VADState.QUIET:
+                        print("[VAD]: Caller started speaking", flush=True)
+                        await task.queue_frame(UserStartedSpeakingFrame())
+                    speech_buffer.extend(upsampled)
+                elif prev_vad_state != VADState.QUIET:
                     print("[VAD]: Caller stopped speaking", flush=True)
                     await task.queue_frame(UserStoppedSpeakingFrame())
-                prev_vad_state = vad_state
+                    if len(speech_buffer) > 6400:  # Ignore clicks shorter than 0.2s
+                        pcm_copy = bytes(speech_buffer)
+                        speech_buffer.clear()
+                        text = await asyncio.to_thread(transcribe_buffer, whisper_model, pcm_copy)
+                        if text:
+                            print(f"[Caller Said]: {text}", flush=True)
+                            await task.queue_frame(
+                                TranscriptionFrame(
+                                    text=text,
+                                    user_id="caller",
+                                    timestamp=str(time.time()),
+                                )
+                            )
+                    else:
+                        speech_buffer.clear()
 
-                await task.queue_frame(
-                    InputAudioRawFrame(audio=upsampled, sample_rate=16000, num_channels=1)
-                )
+                prev_vad_state = vad_state
     except asyncio.IncompleteReadError:
         pass
     finally:
@@ -193,11 +205,12 @@ async def handle_call(
 
 
 async def main():
-    print("Pre-loading F5-TTS model onto GPU...", flush=True)
+    print("Pre-loading Whisper & F5-TTS models onto GPU...", flush=True)
+    whisper_model = WhisperModel("distil-large-v3", device="cuda", compute_type="float16")
     tts_engine = F5TTS(device="cuda")
     port = int(os.getenv("AUDIOSOCKET_PORT", "9092"))
     server = await asyncio.start_server(
-        lambda r, w: handle_call(r, w, tts_engine), "0.0.0.0", port
+        lambda r, w: handle_call(r, w, whisper_model, tts_engine), "0.0.0.0", port
     )
     print(f"Salad Fingers AudioSocket ready on 0.0.0.0:{port}", flush=True)
     async with server:
